@@ -77,6 +77,10 @@ impl Middleware for StartSession {
             session.bind(&context);
         }
 
+        if request.is_precognitive() {
+            return Ok(next.run(request).await);
+        }
+
         let remember = *request.method() == Method::GET
             && request.current_route().is_some()
             && !request.ajax()

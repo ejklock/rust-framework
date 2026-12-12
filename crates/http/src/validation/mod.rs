@@ -329,7 +329,7 @@ async fn validate_root<T: Validate + Sync + ?Sized>(value: &T) -> Result<(), Val
         (Decoded::Struct(decoded_struct), InputKind::Object(input)) => {
             let rules = (decoded_struct.rules)();
             validation = rules
-                .validate_decoded(&tree, input, &empty_failures, None, ValidationMode::Request)
+                .validate_decoded(&tree, input, &empty_failures, None, ValidationMode::Request, None)
                 .await
                 .map_err(ValidationError::Failed)?;
         }
@@ -598,10 +598,12 @@ pub trait ValidatesRequest: Validate {
     /// Returns an error when the check can't run, such as when the user can't be loaded.
     fn authorize(request: &Request) -> impl Future<Output = crate::Result<bool>> + Send;
 
-    /// Returns the rules to validate the decoded input with, given the declared rules. The default
-    /// implementation returns the declared rules unchanged. Laravel checks the returned rules only
-    /// when every field decoded. When a field fails, `self` holds a stand-in value for it, and
-    /// Laravel uses the returned rules only to keep `Password` fields out of the old input.
+    /// Returns the rules to validate the decoded input with. By default, returns the declared rules.
+    ///
+    /// If a field fails to decode, `self` holds a stand-in value for it. When Precognition checks
+    /// selected fields, Laravel still applies the returned rules to those fields. For full validation
+    /// with a decoding error, Laravel uses only the declared rules and checks the returned rules
+    /// for `Password` fields to keep out of the old input.
     ///
     /// # Errors
     ///
@@ -1376,6 +1378,7 @@ impl Rules {
                 &empty_failures,
                 None,
                 ValidationMode::Request,
+                None,
             )
             .await
             .map_err(ValidationError::Failed)?;
@@ -1393,8 +1396,12 @@ impl Rules {
         failed_paths: &HashMap<String, DecodeFailure>,
         request: Option<&Request>,
         mode: ValidationMode,
+        only: Option<regex::Regex>,
     ) -> crate::Result<Validation> {
-        let mut validation = Validation::default();
+        let mut validation = Validation {
+            only,
+            ..Validation::default()
+        };
         let ctx = ValidateContext {
             input,
             failed_paths,
@@ -2556,12 +2563,17 @@ fn descend_with_confirmation<'a>(
 #[derive(Default)]
 pub(crate) struct Validation {
     pub(crate) errors: InvalidInput,
+    only: Option<regex::Regex>,
     stopped: Vec<String>,
     presentations: IndexMap<String, Presentation>,
     submitted_paths: IndexMap<String, String>,
 }
 
 impl Validation {
+    fn includes(&self, path: &str) -> bool {
+        self.only.as_ref().is_none_or(|only| only.is_match(path))
+    }
+
     fn remember_presentation(&mut self, path: &str, presentation: &Presentation) {
         if presentation.label.is_some() || presentation.invalid.is_some() {
             self.presentations.insert(path.to_owned(), presentation.clone());
@@ -2571,6 +2583,9 @@ impl Validation {
     /// Reject a segment path with the `invalid` message, after the rules ran.
     pub(crate) fn reject(&mut self, segments: &[String]) {
         let path = segments.join(".");
+        if !self.includes(&path) {
+            return;
+        }
         let presentation = self.presentations.get(&path).cloned().unwrap_or_default();
         add_error(
             &mut self.errors,
@@ -2591,6 +2606,9 @@ impl Validation {
             } else {
                 self.submitted_path(&error.key())
             };
+            if !error.path.is_empty() && !self.includes(&field) {
+                continue;
+            }
             let has_rule_errors = self.errors.errors().contains_key(&field);
             let has_stopped_parent = self
                 .stopped
@@ -2709,7 +2727,7 @@ fn object_entries(items: &InputObject) -> Vec<(String, &InputValue)> {
 
 /// Rejects the value at `path`, unless the path already has an error.
 fn reject_once(validation: &mut Validation, path: &str, message: &Message, presentation: &Presentation) {
-    if !validation.errors.errors().contains_key(path) {
+    if validation.includes(path) && !validation.errors.errors().contains_key(path) {
         add_error(&mut validation.errors, path, message.render(path, presentation, None));
     }
 }
@@ -2738,6 +2756,10 @@ async fn validate_matching_rules(
     validation: &mut Validation,
     filter: fn(&Rule) -> bool,
 ) -> crate::Result<bool> {
+    if !validation.includes(field.name) {
+        // An unselected parent can still have selected children.
+        return Ok(true);
+    }
     let bail = rules.iter().any(Rule::is_bail);
     for rule in rules {
         if !filter(rule) {
@@ -2826,11 +2848,10 @@ where
     S: Send + Sync,
     T: DeserializeOwned + ValidatesRequest + Send,
 {
-    type Rejection = crate::Error;
+    type Rejection = axum::response::Response;
 
-    async fn from_request(request: http::Request<Body>, state: &S) -> crate::Result<Self> {
-        let request = Request::from_request(request, state).await?;
-        Ok(Self(request.validate().await?))
+    async fn from_request(request: http::Request<Body>, state: &S) -> Result<Self, Self::Rejection> {
+        Ok(Self(ValidRequest::<T>::from_request(request, state).await?.input))
     }
 }
 
@@ -2892,12 +2913,25 @@ where
     S: Send + Sync,
     T: DeserializeOwned + ValidatesRequest + Send,
 {
-    type Rejection = crate::Error;
+    type Rejection = axum::response::Response;
 
-    async fn from_request(request: http::Request<Body>, state: &S) -> crate::Result<Self> {
-        let request = Request::from_request(request, state).await?;
-        let input = request.validate().await?;
+    async fn from_request(request: http::Request<Body>, state: &S) -> Result<Self, Self::Rejection> {
+        use axum::response::IntoResponse;
 
+        let request = Request::from_request(request, state)
+            .await
+            .map_err(IntoResponse::into_response)?;
+        if request.is_precognitive() {
+            let result = request.validate_precognition::<T>().await;
+            return Err(match result {
+                Ok(()) => crate::routing::precognition::success(),
+                Err(error) => error.into_response(),
+            });
+        }
+        let input = request
+            .validate()
+            .await
+            .map_err(|error| crate::Error::from(error).into_response())?;
         Ok(Self { input, request })
     }
 }

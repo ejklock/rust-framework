@@ -31,7 +31,7 @@ pub struct TokenMismatch;
 /// says it comes from the same origin, with `Sec-Fetch-Site: same-origin`. Otherwise, the request
 /// must carry the session's CSRF token in one of three places: a `_token` field, an
 /// `X-CSRF-TOKEN` header, or the `X-XSRF-TOKEN` header that JavaScript clients, including
-/// Inertia, send from the `XSRF-TOKEN` cookie. The middleware sets that cookie on every response.
+/// Inertia, send from the `XSRF-TOKEN` cookie. Precognition responses leave that cookie unchanged.
 ///
 /// `PreventRequestForgery` reads the session, so it must run after
 /// [`StartSession`](super::StartSession), as it does in the `web` group. Without a session, it
@@ -165,18 +165,20 @@ impl Middleware for PreventRequestForgery {
             return Err(TokenMismatch.into());
         }
 
+        if self.origin_only || request.is_precognitive() {
+            return Ok(next.run(request).await);
+        }
+
         let config = request.shared_config();
         let mut response = next.run(request).await;
 
         // JavaScript reads this non-HttpOnly cookie and sends its token back in X-XSRF-TOKEN...
-        if !self.origin_only {
-            let cookie = session_cookie(&config, XSRF_COOKIE, session.token())
-                .http_only(false)
-                .build();
+        let cookie = session_cookie(&config, XSRF_COOKIE, session.token())
+            .http_only(false)
+            .build();
 
-            if let Some(value) = to_header(&cookie) {
-                response.headers_mut().append(header::SET_COOKIE, value);
-            }
+        if let Some(value) = to_header(&cookie) {
+            response.headers_mut().append(header::SET_COOKIE, value);
         }
 
         Ok(response)
