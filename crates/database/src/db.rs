@@ -258,6 +258,7 @@ pub struct DatabaseManager {
     registry: Mutex<Registry>,
     diagnostics: Arc<Diagnostics>,
     lifecycle: Arc<Lifecycle>,
+    /// Dropped after `registry`, so a test's connections close before its database is given back.
     refresh: OnceLock<Refresh>,
 }
 

@@ -25,8 +25,8 @@ fn configure(url: &str) -> laravel::foundation::ApplicationBuilder {
 }
 
 /// Run one test's worth of work on a runtime of its own, as `#[laravel::test]` does. The test's
-/// connections close when its runtime ends, which gives its database back. Two tests that share a
-/// database wait for each other, so the work has a time limit.
+/// database is given back when its application drops, after its connections close. Two tests that
+/// share a database wait for each other, so the work has a time limit.
 fn test<T>(work: impl AsyncFnOnce() -> laravel::Result<T>) -> laravel::Result<T> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -110,6 +110,37 @@ fn tests_that_run_at_the_same_time_get_databases_of_their_own() -> laravel::Resu
     })?;
 
     assert_eq!(files(&root), ["database_unit_1.sqlite", "database_unit_2.sqlite"]);
+    Ok(())
+}
+
+#[test]
+fn a_test_that_ends_gives_its_database_back_without_its_write_lock() -> laravel::Result<()> {
+    let root = TempDir::new("refresh-handover");
+    let url = sqlite(&root);
+    let insert = "INSERT INTO users (email) VALUES ('taylor@laravel.com')";
+
+    test(async || {
+        let app = application(&url, users());
+        database(&app).await?.query(insert).insert().await?;
+        drop(app);
+
+        // The next test starts on another thread before this test's runtime ends, as tests that
+        // run in parallel do...
+        std::thread::scope(|scope| {
+            let next = scope.spawn(|| {
+                test(async || {
+                    let app = application(&url, users());
+                    assert_eq!(count(&app, "SELECT COUNT(*) FROM users").await?, 0);
+                    database(&app).await?.query(insert).insert().await?;
+                    Ok(())
+                })
+            });
+            next.join()
+                .expect("the next test should start on the database the first gave back")
+        })
+    })?;
+
+    assert_eq!(files(&root), ["database_unit_1.sqlite"]);
     Ok(())
 }
 

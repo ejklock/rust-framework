@@ -179,6 +179,14 @@ impl Pool {
     }
 
     fn spawn_close(self: &Arc<Self>, conns: Vec<DriverConn>) {
+        // A test's database goes to the next test once its manager drops, right after its pools are
+        // retired, and SQLite refuses the next test's writes while this test's connection is open
+        // with its own...
+        let conns = if self.test_pinned {
+            self.close_blocking(conns)
+        } else {
+            conns
+        };
         if conns.is_empty() {
             return;
         }
@@ -193,6 +201,16 @@ impl Pool {
             drop(conns);
             self.finish_closes(count);
         }
+    }
+
+    /// Close the connections that can close without being awaited, and return the others.
+    fn close_blocking(&self, conns: Vec<DriverConn>) -> Vec<DriverConn> {
+        let count = conns.len();
+        let open: Vec<DriverConn> = conns.into_iter().filter_map(DriverConn::close_blocking).collect();
+        if open.len() < count {
+            self.finish_closes(count - open.len());
+        }
+        open
     }
 
     fn close_in_background(self: &Arc<Self>, conn: DriverConn) {

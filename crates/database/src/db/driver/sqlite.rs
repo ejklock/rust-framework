@@ -185,6 +185,17 @@ impl SqliteConn {
         }
     }
 
+    /// Closes the SQLite connection as [`Self::close`] does, blocking the calling thread until the
+    /// worker thread exits, for callers that can't await.
+    pub(crate) fn close_blocking(mut self) {
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(Command::Close);
+        }
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+
     pub(crate) async fn execute_simple(&mut self, sql: &str) -> Result<DriverResult, DatabaseError> {
         let sql = sql.to_owned();
         self.request(|reply| Command::ExecuteSimple { sql, reply }).await
