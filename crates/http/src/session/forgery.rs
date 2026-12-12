@@ -165,20 +165,19 @@ impl Middleware for PreventRequestForgery {
             return Err(TokenMismatch.into());
         }
 
-        if self.origin_only || request.is_precognitive() {
-            return Ok(next.run(request).await);
-        }
-
+        let refresh_cookie = !self.origin_only && !request.is_precognitive();
         let config = request.shared_config();
         let mut response = next.run(request).await;
 
         // JavaScript reads this non-HttpOnly cookie and sends its token back in X-XSRF-TOKEN...
-        let cookie = session_cookie(&config, XSRF_COOKIE, session.token())
-            .http_only(false)
-            .build();
+        if refresh_cookie {
+            let cookie = session_cookie(&config, XSRF_COOKIE, session.token())
+                .http_only(false)
+                .build();
 
-        if let Some(value) = to_header(&cookie) {
-            response.headers_mut().append(header::SET_COOKIE, value);
+            if let Some(value) = to_header(&cookie) {
+                response.headers_mut().append(header::SET_COOKIE, value);
+            }
         }
 
         Ok(response)
