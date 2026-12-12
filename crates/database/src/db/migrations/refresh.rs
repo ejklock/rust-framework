@@ -48,7 +48,7 @@ pub struct RefreshDatabase;
 /// The connection a test refreshes, and the slot it borrowed. An in-memory database has no slot.
 pub(in crate::db) struct Refresh {
     connection: String,
-    slot: Option<Slot>,
+    slot: Option<Arc<Slot>>,
     /// The seeders that have seeded the test's database: the slot's `seed_once` seeders, and the
     /// ones the test ran.
     seeded: Mutex<BTreeSet<String>>,
@@ -81,12 +81,12 @@ impl Refresh {
     pub(in crate::db) fn mode(&self, name: &str) -> Mode {
         if name != self.connection {
             return Mode::Test {
-                database: None,
+                slot: None,
                 pinned: true,
             };
         }
         Mode::Test {
-            database: self.slot.as_ref().map(|slot| Arc::clone(&slot.source)),
+            slot: self.slot.clone(),
             pinned: self.slot.is_some(),
         }
     }
@@ -143,7 +143,7 @@ pub async fn refresh(
 
     // Rebuild outside the test's transaction, once the claim's has rolled back...
     let unpinned = Mode::Test {
-        database: Some(Arc::clone(&slot.source)),
+        slot: Some(Arc::clone(slot)),
         pinned: false,
     };
     entry.connect_with(unpinned).close().await;
@@ -279,9 +279,15 @@ async fn rebuild(
 }
 
 /// A database that one test uses at a time, held by a lock on a file in the temporary directory.
-struct Slot {
-    source: Arc<Source>,
+pub(in crate::db) struct Slot {
+    source: Source,
     lock: File,
+}
+
+impl Slot {
+    pub(in crate::db) const fn source(&self) -> &Source {
+        &self.source
+    }
 }
 
 impl Drop for Slot {
@@ -296,7 +302,7 @@ impl Slot {
     /// Take the lowest-numbered slot no other test holds, which may be one that doesn't exist yet.
     /// A crate's unit tests, and each `seed_once` seeder, have slots of their own, so tests built or
     /// seeded differently don't rebuild each other's. An in-memory database needs none.
-    fn lease(entry: &Entry, unit_tests: bool, seed: Option<&str>) -> Result<Option<Self>> {
+    fn lease(entry: &Entry, unit_tests: bool, seed: Option<&str>) -> Result<Option<Arc<Self>>> {
         if is_in_memory(entry) {
             return Ok(None);
         }
@@ -315,10 +321,10 @@ impl Slot {
                 .open(&path)?;
             match file.try_lock() {
                 Ok(()) => {
-                    return Ok(Some(Self {
-                        source: Arc::new(database.slot(&suffix)),
+                    return Ok(Some(Arc::new(Self {
+                        source: database.slot(&suffix),
                         lock: file,
-                    }));
+                    })));
                 }
                 Err(TryLockError::WouldBlock) => {}
                 Err(TryLockError::Error(error)) => return Err(error.into()),
@@ -495,7 +501,7 @@ mod tests {
         let mut outcome = Ok(());
         for iteration in 0..5_000 {
             let slot = Slot::lease(&entry, true, None)?.expect("file-backed SQLite uses a slot");
-            let Source::Sqlite(options) = &*slot.source else {
+            let Source::Sqlite(options) = slot.source() else {
                 unreachable!("SQLite slot produces a SQLite source");
             };
             if options.filename != expected {

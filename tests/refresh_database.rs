@@ -145,6 +145,96 @@ fn a_test_that_ends_gives_its_database_back_without_its_write_lock() -> laravel:
 }
 
 #[test]
+fn a_connection_or_transaction_that_outlives_its_application_keeps_its_database_until_it_drops() -> laravel::Result<()>
+{
+    let root = TempDir::new("refresh-outliving-handle");
+    let url = sqlite(&root);
+    let insert = "INSERT INTO users (email) VALUES ('taylor@laravel.com')";
+
+    // A Connection held past Application::drop keeps the slot until it drops, then hands it back...
+    test(async || {
+        let app = application(&url, users());
+        let connection = database(&app).await?;
+        connection.query(insert).insert().await?;
+        drop(app);
+
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    test(async || {
+                        let app = application(&url, users());
+                        database(&app).await?.query(insert).insert().await?;
+                        Ok(())
+                    })
+                })
+                .join()
+                .expect("a concurrent test should take another slot while the connection is alive")
+        })?;
+
+        drop(connection);
+
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    test(async || {
+                        let app = application(&url, users());
+                        assert_eq!(count(&app, "SELECT COUNT(*) FROM users").await?, 0);
+                        database(&app).await?.query(insert).insert().await?;
+                        Ok(())
+                    })
+                })
+                .join()
+                .expect("the next test should reuse the released slot once the connection drops")
+        })
+    })?;
+
+    assert_eq!(files(&root), ["database_unit_1.sqlite", "database_unit_2.sqlite"]);
+
+    // Same for an open Transaction held past Application::drop...
+    let tx_root = TempDir::new("refresh-outliving-tx");
+    let tx_url = sqlite(&tx_root);
+
+    test(async || {
+        let app = application(&tx_url, users());
+        let mut tx = database(&app).await?.begin().await?;
+        tx.query(insert).insert().await?;
+        drop(app);
+
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    test(async || {
+                        let app = application(&tx_url, users());
+                        database(&app).await?.query(insert).insert().await?;
+                        Ok(())
+                    })
+                })
+                .join()
+                .expect("a concurrent test should take another slot while the transaction is alive")
+        })?;
+
+        drop(tx);
+
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    test(async || {
+                        let app = application(&tx_url, users());
+                        assert_eq!(count(&app, "SELECT COUNT(*) FROM users").await?, 0);
+                        database(&app).await?.query(insert).insert().await?;
+                        Ok(())
+                    })
+                })
+                .join()
+                .expect("the next test should reuse the released slot once the transaction drops")
+        })
+    })?;
+
+    assert_eq!(files(&tx_root), ["database_unit_1.sqlite", "database_unit_2.sqlite"]);
+    Ok(())
+}
+
+#[test]
 fn a_database_that_a_test_committed_to_is_rebuilt_for_the_next_test() -> laravel::Result<()> {
     let root = TempDir::new("refresh-committed");
     let url = sqlite(&root);

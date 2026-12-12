@@ -16,6 +16,7 @@ use crate::{Error, Result};
 
 use super::Entry;
 use super::driver::{DatabaseError, DriverConn, DriverOptions};
+use super::migrations::refresh::Slot;
 use super::routing::RoutingState;
 
 /// How long a pooled connection may sit idle before it's pinged on checkout.
@@ -87,6 +88,7 @@ pub(crate) struct Pool {
     permits: Arc<Semaphore>,
     state: Mutex<PoolState>,
     drained: Notify,
+    slot: Option<Arc<Slot>>,
 }
 
 impl Pool {
@@ -100,6 +102,7 @@ impl Pool {
         idle_timeout: Option<Duration>,
         max_lifetime: Option<Duration>,
         test_pinned: bool,
+        slot: Option<Arc<Slot>>,
     ) -> Arc<Self> {
         let pg_checkout_savepoint = test_pinned && options.driver() == Driver::Postgres;
         #[cfg(feature = "database-sqlite")]
@@ -127,6 +130,7 @@ impl Pool {
                 closed: false,
             }),
             drained: Notify::new(),
+            slot,
         });
 
         if !test_pinned
@@ -179,10 +183,10 @@ impl Pool {
     }
 
     fn spawn_close(self: &Arc<Self>, conns: Vec<DriverConn>) {
-        // A test's database goes to the next test once its manager drops, right after its pools are
-        // retired, and SQLite refuses the next test's writes while this test's connection is open
-        // with its own...
-        let conns = if self.test_pinned {
+        // A test's slot stays locked as long as this pool lives, and SQLite refuses the next
+        // test's writes while this test's connection is still open, so close SQLite synchronously
+        // before returning...
+        let conns = if self.test_pinned || self.slot.is_some() {
             self.close_blocking(conns)
         } else {
             conns
@@ -651,19 +655,17 @@ pub(super) enum Mode {
     /// As the connection's configuration says.
     Configured,
     /// For a test that refreshes the database: one physical connection per pool, never replaced,
-    /// to `database` instead of the configured one when it's set. When `pinned`, the connection
-    /// begins a transaction as it connects and never commits it.
-    Test {
-        database: Option<Arc<Source>>,
-        pinned: bool,
-    },
+    /// to `slot`'s database instead of the configured one when set, holding the slot lock until
+    /// every pool using it drops. When `pinned`, the connection begins a transaction as it
+    /// connects and never commits it.
+    Test { slot: Option<Arc<Slot>>, pinned: bool },
 }
 
 impl Mode {
     /// The database that replaces the connection's configured one.
     pub(super) fn database(&self) -> Option<&Source> {
         match self {
-            Self::Test { database, .. } => database.as_deref(),
+            Self::Test { slot, .. } => slot.as_deref().map(Slot::source),
             Self::Configured => None,
         }
     }
@@ -893,8 +895,9 @@ fn lazy_pools(entry: &Entry, endpoint: Option<&Endpoint>, mode: &Mode) -> Result
                     config.idle_timeout.map(Duration::from),
                     config.max_lifetime.map(Duration::from),
                     false,
+                    None,
                 ),
-                Mode::Test { pinned, .. } => Pool::new(
+                Mode::Test { slot, pinned } => Pool::new(
                     options,
                     config.password_provider.clone(),
                     Arc::clone(&statements),
@@ -903,6 +906,7 @@ fn lazy_pools(entry: &Entry, endpoint: Option<&Endpoint>, mode: &Mode) -> Result
                     None,
                     None,
                     *pinned,
+                    slot.clone(),
                 ),
             };
             Ok(pool)
@@ -1073,6 +1077,7 @@ mod tests {
                 None,
                 None,
                 false,
+                None,
             );
             Arc::get_mut(&mut pool).unwrap().ping_idle_after = ping_idle_after;
             Arc::get_mut(&mut pool).unwrap().ping_timeout = ping_timeout;
@@ -1094,6 +1099,7 @@ mod tests {
                 None,
                 None,
                 false,
+                None,
             )
         }
 
